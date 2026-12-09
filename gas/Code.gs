@@ -121,6 +121,8 @@ const ACTIONS = {
       const o = { item: String(x.item), cat: String(x.cat || '').slice(0, 20), only: !!x.only, size: String(x.size || '').trim().slice(0, 6) };
       // 買 A 送 B：gift 是 B
       if (x.gift && x.gift.item && items.some(m => sameItem_(m, x.gift))) o.gift = { item: String(x.gift.item), cat: String(x.gift.cat || '').slice(0, 20), size: String(x.gift.size || '').trim().slice(0, 6) };
+      // 第二杯 N 元
+      if (x.p2 != null && x.p2 !== '' && isFinite(+x.p2)) o.p2 = Math.min(999, Math.max(0, Math.round(+x.p2)));
       return o;
     });
     const sh = sheet_('groups');
@@ -422,7 +424,7 @@ function summarize_(g, d) {
   os.forEach(o => o.lines.forEach(l => {
     // 客製點餐另外列，不混進品項合計（要先問店家能不能做）
     if (l.custom) { customs.push({ name: o.name, text: l.custom.text, qty: l.qty, fallback: fallback_(l, dups) }); return; }
-    const itemOf = x => { const name = label_(x, dups); return items[name] || (items[name] = { item: name, qty: 0, sets: 0, vars: {} }); };   // 同名不同分類的會帶分類，例如「鍋燒類 拉麵」
+    const itemOf = x => { const name = label_(x, dups); return items[name] || (items[name] = { item: name, qty: 0, sets: 0, setsBy: {}, vars: {} }); };   // 同名不同分類的會帶分類，例如「鍋燒類 拉麵」
     const addVar = (it, parts) => {
       const note = String(l.note || '').trim(), vk = parts.concat(note ? [note] : []).filter(String).join('・');
       const v = it.vars[vk] || (it.vars[vk] = { label: vk, qty: 0, bogo: false });
@@ -432,18 +434,18 @@ function summarize_(g, d) {
     if (gf) {   // 買 A 送 B：A 照一般的算，B 算在 B 自己的品項下面、標「贈品」
       const a = itemOf(l), b = itemOf(gf);
       a.qty += l.qty; addVar(a, [l.size].concat(normOpts_(d, g.shop, l.opts || [], l.cat)));
-      b.qty += l.qty; addVar(b, ['贈品', gf.size].concat(normOpts_(d, g.shop, cup2_(l), gf.cat)));
+      b.qty += l.qty; addVar(b, [hasP2_(l) ? setLabel_(l) : '贈品', gf.size].concat(normOpts_(d, g.shop, cup2_(l), gf.cat)));
       return;
     }
     const it = itemOf(l);
     it.qty += l.qty * (l.bogo ? 2 : 1);                 // 買一送一的一組是 2 杯
-    if (l.bogo) it.sets += l.qty;
+    if (l.bogo) { it.sets += l.qty; it.setsBy[setLabel_(l)] = (it.setsBy[setLabel_(l)] || 0) + l.qty; }
     // 買一送一拆成兩杯各自統計（兩杯甜度冰塊可能不同），店家照杯數做
     const cups = l.bogo ? [l.opts || [], cup2_(l)] : [l.opts || []];
     // 一種規格 = 份量・選項（照選項組順序、單選沒選補預設）・備註；同樣規格合併計數，不列人名
     cups.forEach(opts => {
       const note = String(l.note || '').trim();
-      const vk = [l.bogo ? '買一送一' : '', l.size].concat(normOpts_(d, g.shop, opts, l.cat), note ? [note] : []).filter(String).join('・');
+      const vk = [l.bogo ? setLabel_(l) : '', l.size].concat(normOpts_(d, g.shop, opts, l.cat), note ? [note] : []).filter(String).join('・');
       const v = it.vars[vk] || (it.vars[vk] = { label: vk, qty: 0, bogo: !!l.bogo });
       v.qty += l.qty;
     });
@@ -525,7 +527,7 @@ function bubble_(g, d) {
     const simple = it.vars.length === 1 && !it.vars[0].label;
     itemRows.push(row(it.item, '×' + it.qty + (it.sets ? ' 杯' : ''), { l: { weight: 'bold' }, r: { weight: 'bold' } }));
     if (!simple) it.vars.forEach(v => itemRows.push(row('　' + (v.label || '（一般）'), '×' + v.qty + (v.bogo ? ' 杯' : ''), { l: { color: muted, size: 'xs' }, r: { color: muted, size: 'xs' } })));
-    if (it.sets) itemRows.push(txt('　買一送一共 ' + it.sets + ' 組', { size: 'xxs', color: muted }));
+    if (it.sets) itemRows.push(txt('　' + Object.keys(it.setsBy).map(k => k + '共 ' + it.setsBy[k] + ' 組').join('、'), { size: 'xxs', color: muted }));
   });
   if (s.customs.length) {
     itemRows.push({ type: 'separator', margin: 'lg' }, title('客製點餐（先問店家能不能做）'));
@@ -786,6 +788,7 @@ function cleanLines_(lines) {
       cat: String(l.cat || '').slice(0, 20),
       bogo: !!l.bogo,
       size: String(l.size || '').trim().slice(0, 6),
+      ...(l.bogo && hasP2_(l) ? { p2: Math.min(999, Math.max(0, Math.round(l.p2))) } : {}),
       ...(l.bogo && l.gift && l.gift.item ? { gift: { item: String(l.gift.item).slice(0, 40), cat: String(l.gift.cat || '').slice(0, 20), size: String(l.gift.size || '').trim().slice(0, 6) } } : {}),
       opts: (Array.isArray(l.opts) ? l.opts : []).map(String).slice(0, 12),
       opts2: l.bogo && Array.isArray(l.opts2) ? l.opts2.map(String).slice(0, 12) : [],
@@ -806,10 +809,13 @@ function sumAmt_(lines) { return lines.reduce((s, l) => s + l.unit * l.qty, 0); 
 function gift_(l) { return l.bogo && l.gift && l.gift.item ? l.gift : null; }
 // 買一送一第 2 杯的選項；沒有另外選就跟第 1 杯一樣（買 A 送 B 的第 2 杯是另一個品項，只看 opts2）
 function cup2_(l) { return gift_(l) ? (l.opts2 || []) : l.opts2 && l.opts2.length ? l.opts2 : (l.opts || []); }
+// 第二杯 N 元：l.p2 是第 2 杯的價格
+function hasP2_(l) { return typeof l.p2 === 'number'; }
+function setLabel_(l) { return hasP2_(l) ? '第二杯' + l.p2 + '元' : '買一送一'; }
 function variant_(l) {
   const gf = gift_(l);
-  if (gf) return [l.size].concat(l.opts || []).filter(String).join(' ') + '／送 ' + [gf.item, gf.size].concat(cup2_(l)).filter(String).join(' ');
-  const v = [l.bogo ? '買一送一' : '', l.size].concat(l.opts || []).filter(String).join(' ');
+  if (gf) return [hasP2_(l) ? setLabel_(l) : '', l.size].concat(l.opts || []).filter(String).join(' ') + (hasP2_(l) ? '／第2杯 ' : '／送 ') + [gf.item, gf.size].concat(cup2_(l)).filter(String).join(' ');
+  const v = [l.bogo ? setLabel_(l) : '', l.size].concat(l.opts || []).filter(String).join(' ');
   const c2 = cup2_(l).join(' ');
   return l.bogo && c2 !== (l.opts || []).join(' ') ? v + '／第2杯 ' + c2 : v;
 }
