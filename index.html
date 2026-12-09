@@ -188,6 +188,15 @@ svg{display:block;flex:none}
 /* menu */
 .notice{display:flex;gap:10px;align-items:center;background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:10px 12px;font-size:13.5px;margin-top:12px}
 .notice.closed{background:var(--chili-soft);border-color:transparent;color:var(--chili);font-weight:500}
+.bookbar{display:flex;gap:10px;align-items:center;background:var(--yolk-soft);border-radius:14px;padding:12px 12px 12px 14px;margin-top:12px;color:var(--ink)}
+.bookbar.late{background:var(--chili-soft);color:var(--chili);animation:bkpulse 1.6s ease-in-out infinite}
+.bookbar .bk-t{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
+.bookbar .bk-t b{font-size:15px}
+.bookbar .bk-t small{font-size:12.5px;color:var(--muted)}
+.bookbar .bk-btn{flex:none;border:0;border-radius:10px;padding:10px 14px;font:inherit;font-weight:700;background:var(--leaf);color:var(--on-leaf);cursor:pointer}
+.bookdone{display:block;width:100%;text-align:left;border:0;background:none;font:inherit;font-size:13px;color:var(--leaf);padding:8px 4px 0;cursor:pointer}
+@keyframes bkpulse{50%{box-shadow:0 0 0 4px var(--chili-soft)}}
+@media (prefers-reduced-motion:reduce){.bookbar.late{animation:none}}
 .sec{scroll-margin-top:calc(var(--hdr,150px) + 6px);margin-top:18px}
 .sec h3{font-family:var(--f-display);font-weight:400;font-size:17px;margin:0 2px 8px}
 .menu{background:var(--surface);border-radius:var(--r);box-shadow:var(--shadow);overflow:hidden}
@@ -798,6 +807,7 @@ const Mock = (() => {
       d.groups.push(g); return { ok: true, id: g.id };
     },
     closeGroup(d, p) { need(p); grp(d, p.groupId).status = 'closed'; return { ok: true }; },
+    setBooked(d, p) { const g = grp(d, p.groupId); g.booked = p.on ? { by: String(p.by || '').slice(0, 20), at: now() } : null; return { ok: true }; },
     deleteGroup(d, p) {
       need(p); grp(d, p.groupId);
       d.groups = d.groups.filter(g => g.id !== p.groupId); d.orders = d.orders.filter(o => o.groupId !== p.groupId);
@@ -896,7 +906,7 @@ const Fire = (() => {
       shops: shops.map(s => ({ name: s.name, type: s.type, phone: s.phone || '', note: s.note || '', disabled: !!s.disabled, closed: cleanClosed(s.closed) })),
       menu: shops.flatMap(s => (s.menu || []).map(m => Object.assign({ shop: s.name }, m))),
       options: raw.meta.options || [], members: raw.meta.members || [],
-      groups: raw.groups.map(g => ({ id: g.id, shop: g.shop, deadline: g.deadline, status: g.status, note: g.note || '', createdAt: g.createdAt || 0, promos: g.promos || [] })),
+      groups: raw.groups.map(g => ({ id: g.id, shop: g.shop, deadline: g.deadline, status: g.status, note: g.note || '', createdAt: g.createdAt || 0, promos: g.promos || [], booked: g.booked || null })),
       orders: raw.orders.map(o => ({ groupId: o.groupId, name: o.name, lines: o.lines || [], total: o.total || 0, paid: o.paid || 0, updatedAt: o.updatedAt || 0 })),
     };
   }
@@ -950,6 +960,11 @@ const Fire = (() => {
       return { ok: true, id };
     },
     async closeGroup(p) { need(p); await fs.updateDoc(fs.doc(db, 'groups', p.groupId), { status: 'closed' }); return { ok: true }; },
+    // 訂飯提醒的「已訂」：誰都能按（負責打電話的人不一定有 PIN）
+    async setBooked(p) {
+      await fs.updateDoc(fs.doc(db, 'groups', p.groupId), { booked: p.on ? { by: String(p.by || '').slice(0, 20), at: now() } : null });
+      return { ok: true };
+    },
     async extendGroup(p) {
       need(p); const g = groupOf(p.groupId); if (!g) throw apiErr('NOGROUP', '找不到這一團');
       await fs.updateDoc(fs.doc(db, 'groups', g.id), { status: 'open', deadline: Math.max(now(), g.deadline) + Math.min(240, +p.minutes || 15) * 60e3, pushedAt: 0 });
@@ -1252,11 +1267,41 @@ function renderMain() {
   } else main.innerHTML = homeHtml();
 }
 
+/* 訂飯提醒：有便當團的日子，10:00 起首頁置頂提醒負責人打電話訂；10:30 還沒按「已訂」就變紅 */
+const BOOK_FROM = 10 * 60, BOOK_LATE = 10 * 60 + 30, BOOK_UNTIL = 14 * 60;
+const minsNow = () => { const d = new Date(now()); return d.getHours() * 60 + d.getMinutes(); };
+// 今天截止、有人點的便當團（沒人點就不用打電話）
+const bookGroups = () => S.data.groups.filter(g => g.status !== 'deleted' && sameDay(g.deadline, now()) && shopOf(g).type === '便當' && ordersOf(g.id).some(o => o.lines.length))
+  .sort((a, b) => a.deadline - b.deadline);
+function bookLevel() { const m = minsNow(); return m < BOOK_FROM || m >= BOOK_UNTIL ? 0 : m < BOOK_LATE ? 1 : 2; }
+const bookKey = () => { const lv = bookLevel(); return lv + ':' + (lv ? bookGroups().map(g => g.id + (g.booked ? '+' : '')).join() : ''); };
+function bookHtml() {
+  const lv = bookLevel(); if (!lv) return '';
+  return bookGroups().map(g => {
+    const shop = shopOf(g), qty = ordersOf(g.id).reduce((s, o) => s + sumQty(o.lines), 0);
+    if (g.booked) return `<button class="bookdone" data-act="unbook" data-id="${esc(g.id)}">✔ ${esc(g.shop)} 已訂（${esc(g.booked.by || '有人')} ${fmtTime(g.booked.at)}）</button>`;
+    const still = isOpen(g) ? ` · ${fmtTime(g.deadline)} 截止` : '';
+    return `<div class="bookbar ${lv === 2 ? 'late' : ''}" role="alert">
+      <span class="bk-t"><b>${lv === 2 ? '⚠️ 10:30 了，便當還沒訂！' : '🍱 便當還沒訂'}</b>
+      <small class="num">${esc(g.shop)} · ${qty} 份${still}${shop.phone ? ' · ' + esc(shop.phone) : ''}</small></span>
+      <button class="bk-btn" data-act="book" data-id="${esc(g.id)}">已訂</button></div>`;
+  }).join('');
+}
+
+async function setBooked(gid, on) {
+  const g = S.data.groups.find(x => x.id === gid); if (!g) return;
+  const before = g.booked;
+  g.booked = on ? { by: S.me || '', at: now() } : null; softRender();
+  try { await api('setBooked', { groupId: gid, on, by: S.me || '' }); toast(on ? '記下來了：' + g.shop + ' 已訂' : '已改回還沒訂'); }
+  catch (e) { g.booked = before; softRender(); toast('沒存到：' + (e.message || '連線失敗')); }
+}
+
 function homeHtml() {
   const gs = S.data.groups;
   const open = gs.filter(isOpen).sort((a, b) => a.deadline - b.deadline);
   const past = gs.filter(g => !isOpen(g)).sort((a, b) => b.deadline - a.deadline);
   let h = DEMO ? `<div class="demo"><span><b>試用模式</b>　範例資料，只存在這支手機</span><button data-act="reset-demo">重設</button></div>` : '';
+  h += bookHtml();
   const ov = overview();
   if (ov.people.length) h += `<button class="ovcard" data-act="open-today">
     <span class="ov-l"><b>今日總覽</b><small class="num">${ov.groups.length} 團 · ${ov.people.length} 人 · ${money(ov.total)}</small></span>
@@ -2596,6 +2641,11 @@ const ACT = {
     catch (e) { renderMain(); toast('有一筆沒存到：' + (e.message || '連線失敗')); }
   },
   'open-today': () => { location.hash = 'today'; },
+  book: el => setBooked(el.dataset.id, true),
+  unbook: async el => {
+    const g = S.data.groups.find(x => x.id === el.dataset.id); if (!g || !g.booked) return;
+    if (await confirmSheet('改回還沒訂', `「${g.shop}」會改回「便當還沒訂」，大家的首頁會再出現提醒。`, '改回還沒訂')) setBooked(g.id, false);
+  },
   rand: () => randomOpen(),
   'share-today': () => shareSheet('分享今日總覽', overviewShareText()),
   copy: () => copyText(storeText(curGroup())),
@@ -2657,7 +2707,7 @@ window.addEventListener('scroll', () => { if (!spyRaf) spyRaf = requestAnimation
 window.addEventListener('resize', setHdr);
 
 // 倒數計時
-let lastOpen = '';
+let lastOpen = '', lastBook = '';
 setInterval(() => {
   $$('[data-cd]').forEach(el => {
     const g = { deadline: +el.dataset.cd, status: el.dataset.st };
@@ -2667,6 +2717,7 @@ setInterval(() => {
   });
   const openIds = S.data.groups.filter(isOpen).map(g => g.id).join();
   if (S.loaded && openIds !== lastOpen) { if (lastOpen) softRender(); lastOpen = openIds; }
+  if (S.loaded && S.view === 'home') { const bk = bookKey(); if (bk !== lastBook) { if (lastBook) softRender(); lastBook = bk; } }
 }, 1000);
 
 /* ================= 自動更新：網站上有新版就換新（LINE 內建瀏覽器常常一直用舊的檔案） ================= */
