@@ -1125,6 +1125,7 @@ const cdHtml = g => `<span class="cd ${cdClass(g)}" data-cd="${g.deadline}" data
 
 /* ================= 資料同步 ================= */
 function applyData(d, fromCache) {
+  if (!fromCache) S.fresh = true;   // 已經拿到伺服器的最新資料（不是手機裡的舊快取）
   const next = {
     shops: d.shops || [], menu: d.menu || [], options: d.options || [], members: d.members || [], groups: d.groups || [],
     orders: (d.orders || []).map(o => Object.assign({}, o, { lines: Array.isArray(o.lines) ? o.lines : [] })),
@@ -1325,6 +1326,36 @@ function pushHtml() {
   if (Push.on()) return row('🔔 訂飯提醒通知已開啟', '有便當團的日子，9:40、9:50 還沒人按「已訂」就通知這支手機', `<button class="sbtn" data-act="push-off">關閉</button>`);
   return row('🔔 訂飯提醒通知', '負責訂便當的人開：9:40、9:50 還沒人按「已訂」就通知你', `<button class="sbtn" data-act="push-on">開啟</button>`);
 }
+// 點了訂飯提醒通知：直接問「訂好了嗎？」（網址 ?book=團ID，或 App 已經開著時由通知那邊傳訊息過來）
+let bookAsking = false;
+async function askBook(ids) {
+  if (bookAsking) return; bookAsking = true;
+  try {
+    for (let i = 0; i < 60 && !S.fresh; i++) await sleep(250);   // 等最新資料，免得拿快取誤判還沒訂
+    const want = String(ids || '').split(',').filter(Boolean);
+    const gs = bookGroups().filter(g => !want.length || want.includes(g.id));
+    const todo = gs.filter(g => !g.booked);
+    if (!todo.length) { if (gs.length) toast('今天的便當已經有人按「已訂」了'); return; }
+    if (S.sheet) closeSheet(true);
+    if (S.view !== 'home') location.hash = '';
+    for (const g of todo) {
+      const shop = shopOf(g), qty = ordersOf(g.id).reduce((n, o) => n + sumQty(o.lines), 0);
+      const ok = await confirmSheet(g.shop + ' 訂好了嗎？', qty + ' 份' + (shop.phone ? '，電話 ' + shop.phone : '') + '。按「已訂」後，大家的提醒都會消失。', '已訂');
+      const now2 = S.data.groups.find(x => x.id === g.id);
+      if (ok && now2 && now2.booked) toast('剛剛已經有人按「已訂」了');
+      else if (ok) await setBooked(g.id, true);
+    }
+  } finally { bookAsking = false; }
+}
+function bookFromUrl() {
+  const q = new URLSearchParams(location.search), ids = q.get('book');
+  if (ids == null) return;
+  q.delete('book');
+  try { history.replaceState(null, '', location.pathname + (q.toString() ? '?' + q : '') + location.hash); } catch (e) {}
+  askBook(ids);
+}
+if ('serviceWorker' in navigator) navigator.serviceWorker.addEventListener('message', e => { if (e.data && e.data.book != null) askBook(e.data.book); });
+
 // 打開時順手更新推播代碼（代碼偶爾會換）
 async function pushRefresh() {
   if (!Push.on()) return;
@@ -2795,7 +2826,7 @@ async function checkUpdate(startup) {
     if (!m) return;
     const sig = codeSig(m[1]); if (sig === MY_SIG) return;
     // 剛打開、手上沒有正在存的單：直接換新版；同一個新版只自動換一次，避免一直重新載入
-    const busyNow = Object.keys(S.pending).some(k => S.pending[k]) || !!S.sheet || !!(S.edit && S.edit.dirty);
+    const busyNow = Object.keys(S.pending).some(k => S.pending[k]) || !!S.sheet || !!(S.edit && S.edit.dirty) || bookAsking;
     let tried = ''; try { tried = sessionStorage.getItem('jt_upd') || ''; } catch (e) {}
     if (startup && !busyNow && tried !== sig) {
       try { sessionStorage.setItem('jt_upd', sig); } catch (e) {}
@@ -2825,6 +2856,7 @@ window.addEventListener('pagehide', flushAll);
   else refresh();
   setTimeout(() => checkUpdate(true), 1200);
   setTimeout(pushRefresh, 4000);
+  bookFromUrl();
 })();
 </script>
 </body>

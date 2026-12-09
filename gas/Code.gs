@@ -629,7 +629,7 @@ function bookReminder_() {
   }).join('、');
 
   const late = step >= 3;
-  webPushAll_(late ? '⚠️ 10:00 了，便當還沒訂！' : '🍱 便當還沒訂', info + '\n訂好了請到網頁按「已訂」');
+  webPushAll_(late ? '⚠️ 10:00 了，便當還沒訂！' : '🍱 便當還沒訂', info + '\n訂好了點這則通知按「已訂」', gs.map(g => g.id));
   if (late) lineBookAll_(info);
 }
 function cleanBookProps_(props, day) {
@@ -653,19 +653,26 @@ function lineBookAll_(info) {
 }
 
 // 網頁推播：用 Firebase 服務帳號（指令碼屬性 FCM_SA）發給 push 集合裡每一支手機
-function webPushAll_(title, body) {
+// gids：要提醒的團；有的話點通知會直接跳「已訂」確認框，Android 通知上還會多一顆「已訂」按鈕
+function webPushAll_(title, body, gids) {
   if (!prop_('FCM_SA')) return;
   const tk = saToken_();
   const list = fsListAuth_('push', tk);
-  const link = prop_('SITE_URL') || 'https://zskai-git.github.io/lunch-order/';
+  const base = prop_('SITE_URL') || 'https://zskai-git.github.io/lunch-order/';
+  const ids = (gids || []).join(',');
+  const link = ids ? base + (base.indexOf('?') < 0 ? '?' : '&') + 'book=' + encodeURIComponent(ids) : base;
+  const icon = base.replace(/[?#].*$/, '').replace(/[^/]*$/, '') + 'assets/logo-192.png';
   list.forEach(x => {
     if (!x.token) return;
+    const note = { title: title, body: body, tag: 'book', renotify: true, icon: icon };
+    if (ids) note.actions = [{ action: 'booked', title: '✅ 已訂' }];
     const r = UrlFetchApp.fetch('https://fcm.googleapis.com/v1/projects/' + FB.project + '/messages:send', {
       method: 'post', contentType: 'application/json', muteHttpExceptions: true,
       headers: { Authorization: 'Bearer ' + tk },
       payload: JSON.stringify({ message: { token: x.token, webpush: {
         headers: { Urgency: 'high', TTL: '1800' },
-        notification: { title: title, body: body, tag: 'book', renotify: true },
+        notification: note,
+        data: { gids: ids, by: String(x.name || ''), link: link },
         fcm_options: { link: link },
       } } }),
     });
@@ -707,8 +714,13 @@ function fsListAuth_(col, tk) {
   return out;
 }
 
-/** 手動測試：馬上發一則網頁推播給所有開了通知的手機（不會發 LINE） */
-function testWebPush() { webPushAll_('🔔 測試：訂飯提醒', '看到這則就代表通知設定成功了'); }
+/** 手動測試：馬上發一則網頁推播給所有開了通知的手機（不會發 LINE、不會記錄已訂）。
+    今天有便當團的話，點通知會跳出「已訂」確認框（可以按「取消」） */
+function testWebPush() {
+  const d = lineData_(), day = fmt_(Date.now(), 'yyyyMMdd');
+  const gs = d.groups.filter(g => fmt_(g.deadline, 'yyyyMMdd') === day && (d.shops.filter(s => s.name === g.shop)[0] || { type: '便當' }).type === '便當');
+  webPushAll_('🔔 測試：訂飯提醒', gs.length ? '點這則通知試試「已訂」確認框（按取消就不會記錄）' : '看到這則就代表通知設定成功了', gs.map(g => g.id));
+}
 
 /* ================= Firebase（Firestore）：網頁的資料都放在這裡，LINE Bot 從這裡讀 ================= */
 
