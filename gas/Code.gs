@@ -10,6 +10,7 @@
  *   SITE_URL          點餐網頁網址（LINE 回覆裡的按鈕會用到）
  *   PUSH_ON_DEADLINE  true = 截止時自動推播統計到群組（會用到每月免費推播額度）
  *   LINE_GROUP_ID     不用填，Bot 在群組收到訊息時會自動記下
+ *   FCM_SA            訂飯提醒網頁推播用：Firebase 服務帳號金鑰（整個 JSON 檔的內容貼進來）
  */
 
 const PIN = '2750';
@@ -584,8 +585,9 @@ function lineApi_(kind, payload) {
   if (r.getResponseCode() !== 200) console.error('LINE ' + kind + ' ' + r.getResponseCode() + ' ' + r.getContentText());
 }
 
-/** 每 5 分鐘由觸發條件執行：截止的團推播一次統計（PUSH_ON_DEADLINE=true 才會推） */
+/** 每 5 分鐘由觸發條件執行：訂飯提醒；截止的團推播一次統計（PUSH_ON_DEADLINE=true 才會推） */
 function checkDeadlines() {
+  try { bookReminder_(); } catch (e) { console.error('訂飯提醒失敗 ' + e.message); }
   if (prop_('PUSH_ON_DEADLINE') !== 'true') return;
   const to = prop_('LINE_GROUP_ID');
   if (!to || !prop_('LINE_TOKEN')) return;
@@ -596,6 +598,117 @@ function checkDeadlines() {
     if (DATA_SOURCE === 'firebase') fsPatch_('groups/' + g.id, { pushedAt: t });
   });
 }
+
+/* ================= 訂飯提醒 =================
+   有便當團（今天截止、有人點）而且還沒人在網頁按「已訂」：
+   9:40、9:50 網頁推播給開了通知的手機；10:00 再推一次，並在 LINE 群組 @all（每月最多 BOOK_LINE_MAX 次，保護免費額度）
+   觸發條件每 5 分鐘跑一次，所以實際時間會晚 0～5 分鐘；11:00 以後就不補發 */
+const BOOK_STEPS = [9 * 60 + 40, 9 * 60 + 50, 10 * 60];
+const BOOK_STOP = 11 * 60;
+const BOOK_LINE_MAX = 5;
+
+function bookReminder_() {
+  const t = Date.now(), m = +fmt_(t, 'H') * 60 + +fmt_(t, 'm'), day = fmt_(t, 'yyyyMMdd');
+  if (m >= BOOK_STOP) return;
+  let step = 0; BOOK_STEPS.forEach((x, i) => { if (m >= x) step = i + 1; });
+  const props = PropertiesService.getScriptProperties(), key = 'BOOK_DONE_' + day;
+  const done = +(props.getProperty(key) || 0);
+  if (step <= done) return;
+  props.setProperty(key, String(step));        // 先記下來：就算這次出錯也不會每 5 分鐘一直重發
+  cleanBookProps_(props, day);
+
+  const d = lineData_();
+  const gs = d.groups.filter(g => fmt_(g.deadline, 'yyyyMMdd') === day && !g.booked
+    && (d.shops.filter(s => s.name === g.shop)[0] || { type: '便當' }).type === '便當'
+    && d.orders.some(o => o.groupId === g.id));
+  if (!gs.length) return;
+  const info = gs.map(g => {
+    const shop = d.shops.filter(s => s.name === g.shop)[0] || {};
+    const qty = d.orders.filter(o => o.groupId === g.id).reduce((n, o) => n + o.lines.reduce((k, l) => k + (l.qty || 0), 0), 0);
+    return g.shop + ' ' + qty + ' 份' + (shop.phone ? '（' + shop.phone + '）' : '');
+  }).join('、');
+
+  const late = step >= 3;
+  webPushAll_(late ? '⚠️ 10:00 了，便當還沒訂！' : '🍱 便當還沒訂', info + '\n訂好了請到網頁按「已訂」');
+  if (late) lineBookAll_(info);
+}
+function cleanBookProps_(props, day) {
+  Object.keys(props.getProperties()).forEach(k => { if (k.indexOf('BOOK_DONE_') === 0 && k !== 'BOOK_DONE_' + day) props.deleteProperty(k); });
+}
+
+// LINE 群組 @all：一次算群組人數那麼多則，所以每月有上限
+function lineBookAll_(info) {
+  const to = prop_('LINE_GROUP_ID'); if (!to || !prop_('LINE_TOKEN')) return;
+  const props = PropertiesService.getScriptProperties(), key = 'BOOK_LINE_' + fmt_(Date.now(), 'yyyyMM');
+  const n = +(props.getProperty(key) || 0);
+  if (n >= BOOK_LINE_MAX) { console.log('本月 LINE @all 已達 ' + BOOK_LINE_MAX + ' 次，這次不發'); return; }
+  props.setProperty(key, String(n + 1));
+  Object.keys(props.getProperties()).forEach(k => { if (k.indexOf('BOOK_LINE_') === 0 && k !== key) props.deleteProperty(k); });
+  const url = prop_('SITE_URL');
+  push_(to, [{
+    type: 'textV2',
+    text: '{all} ⚠️ 10:00 了，今天的便當還沒訂！\n' + info + '\n負責的人打電話訂好後，請到網頁按「已訂」' + (url ? '\n' + url : ''),
+    substitution: { all: { type: 'mention', mentionee: { type: 'all' } } },
+  }]);
+}
+
+// 網頁推播：用 Firebase 服務帳號（指令碼屬性 FCM_SA）發給 push 集合裡每一支手機
+function webPushAll_(title, body) {
+  if (!prop_('FCM_SA')) return;
+  const tk = saToken_();
+  const list = fsListAuth_('push', tk);
+  const link = prop_('SITE_URL') || 'https://zskai-git.github.io/lunch-order/';
+  list.forEach(x => {
+    if (!x.token) return;
+    const r = UrlFetchApp.fetch('https://fcm.googleapis.com/v1/projects/' + FB.project + '/messages:send', {
+      method: 'post', contentType: 'application/json', muteHttpExceptions: true,
+      headers: { Authorization: 'Bearer ' + tk },
+      payload: JSON.stringify({ message: { token: x.token, webpush: {
+        headers: { Urgency: 'high', TTL: '1800' },
+        notification: { title: title, body: body, tag: 'book', renotify: true },
+        fcm_options: { link: link },
+      } } }),
+    });
+    const c = r.getResponseCode();
+    if (c === 404 || (c === 400 && /registration token|UNREGISTERED|INVALID_ARGUMENT/.test(r.getContentText()))) {
+      // 手機那邊關了通知或解除安裝：清掉這個代碼
+      UrlFetchApp.fetch(FS_BASE + '/push/' + encodeURIComponent(x._id), { method: 'delete', muteHttpExceptions: true, headers: { Authorization: 'Bearer ' + tk } });
+    } else if (c !== 200) console.error('FCM ' + c + ' ' + r.getContentText().slice(0, 200));
+  });
+}
+// 服務帳號 → Google 存取權杖（推播＋讀 push 集合），快取 50 分鐘
+function saToken_() {
+  const cache = CacheService.getScriptCache(), hit = cache.get('sa_tk'); if (hit) return hit;
+  const sa = JSON.parse(prop_('FCM_SA')), now = Math.floor(Date.now() / 1000);
+  const b64 = o => Utilities.base64EncodeWebSafe(typeof o === 'string' ? o : JSON.stringify(o)).replace(/=+$/, '');
+  const head = b64({ alg: 'RS256', typ: 'JWT' }) + '.' + b64({
+    iss: sa.client_email, aud: 'https://oauth2.googleapis.com/token', iat: now, exp: now + 3600,
+    scope: 'https://www.googleapis.com/auth/firebase.messaging https://www.googleapis.com/auth/datastore',
+  });
+  const sig = Utilities.base64EncodeWebSafe(Utilities.computeRsaSha256Signature(head, sa.private_key)).replace(/=+$/, '');
+  const r = UrlFetchApp.fetch('https://oauth2.googleapis.com/token', {
+    method: 'post', muteHttpExceptions: true,
+    payload: { grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer', assertion: head + '.' + sig },
+  });
+  if (r.getResponseCode() !== 200) throw new Error('服務帳號登入失敗 ' + r.getContentText().slice(0, 200));
+  const tk = JSON.parse(r.getContentText()).access_token;
+  cache.put('sa_tk', tk, 3000);
+  return tk;
+}
+function fsListAuth_(col, tk) {
+  let out = [], token = '';
+  do {
+    const r = UrlFetchApp.fetch(FS_BASE + '/' + col + '?pageSize=300' + (token ? '&pageToken=' + encodeURIComponent(token) : ''),
+      { muteHttpExceptions: true, headers: { Authorization: 'Bearer ' + tk } });
+    if (r.getResponseCode() !== 200) throw new Error('讀推播名單失敗 ' + r.getResponseCode() + ' ' + r.getContentText().slice(0, 200));
+    const j = JSON.parse(r.getContentText());
+    out = out.concat((j.documents || []).map(fsDoc_)); token = j.nextPageToken || '';
+  } while (token);
+  return out;
+}
+
+/** 手動測試：馬上發一則網頁推播給所有開了通知的手機（不會發 LINE） */
+function testWebPush() { webPushAll_('🔔 測試：訂飯提醒', '看到這則就代表通知設定成功了'); }
 
 /* ================= Firebase（Firestore）：網頁的資料都放在這裡，LINE Bot 從這裡讀 ================= */
 
@@ -649,7 +762,7 @@ function fsAll_(since) {
   const meta = (fsList_('meta').filter(x => x._id === 'app')[0]) || { members: [], options: [] };
   const groups = (since ? fsQuery_('groups', 'deadline', 'GREATER_THAN', since) : fsList_('groups')).map(g => ({
     id: g._id, shop: g.shop, deadline: g.deadline, status: g.status === 'closed' ? 'closed' : 'open',
-    note: g.note || '', createdAt: g.createdAt || 0, promos: g.promos || [], pushedAt: g.pushedAt || 0,
+    note: g.note || '', createdAt: g.createdAt || 0, promos: g.promos || [], pushedAt: g.pushedAt || 0, booked: g.booked || null,
   }));
   const orders = (since ? fsQuery_('orders', 'gdl', 'GREATER_THAN', since) : fsList_('orders'))
     .filter(o => o.lines && o.lines.length)

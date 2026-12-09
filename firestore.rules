@@ -51,5 +51,13 @@ service cloud.firestore {
       allow delete: if !existsAfter(/databases/$(db)/documents/groups/$(resource.data.groupId))
         || inTime(groupAfter(resource.data.groupId), nowMs());
     }
+
+    // 訂飯提醒通知：文件 ID = 手機的推播代碼。不能讀、不能列出（只有 Apps Script 用服務帳號讀）
+    match /push/{token} {
+      allow read: if false;
+      allow create, update: if request.resource.data.token == token && str(token, 400)
+        && str(request.resource.data.name, 20) && request.resource.data.at is number;
+      allow delete: if true;
+    }
   }
 }

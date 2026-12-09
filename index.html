@@ -195,6 +195,10 @@ svg{display:block;flex:none}
 .bookbar .bk-t small{font-size:12.5px;color:var(--muted)}
 .bookbar .bk-btn{flex:none;border:0;border-radius:10px;padding:10px 14px;font:inherit;font-weight:700;background:var(--leaf);color:var(--on-leaf);cursor:pointer}
 .bookdone{display:block;width:100%;text-align:left;border:0;background:none;font:inherit;font-size:13px;color:var(--leaf);padding:8px 4px 0;cursor:pointer}
+.pushrow{display:flex;gap:10px;align-items:center;background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:10px 12px;margin-top:22px}
+.pushrow .pr-t{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
+.pushrow .pr-t b{font-size:14px}
+.pushrow .pr-t small{font-size:12px;color:var(--muted)}
 @keyframes bkpulse{50%{box-shadow:0 0 0 4px var(--chili-soft)}}
 @media (prefers-reduced-motion:reduce){.bookbar.late{animation:none}}
 .sec{scroll-margin-top:calc(var(--hdr,150px) + 6px);margin-top:18px}
@@ -508,6 +512,8 @@ const CONFIG = {
   // 舊後端（Apps Script）網址；LINE Bot 也還在這裡
   API_URL: 'https://script.google.com/macros/s/AKfycbz1JWHCvcu4qtIPlweQ9V2feZZwtIv46TUJH237UPkpJAMPtrU5C2TXfj8pWQKmBxU_tg/exec',
   POLL_MS: 15000,
+  // 網頁推播（訂飯提醒）的公開金鑰：Firebase 後台 → 專案設定 → Cloud Messaging → 網路推播憑證。留空 = 不顯示通知開關
+  VAPID: '',
 };
 const PIN = '2750';
 const DEMO = CONFIG.BACKEND === 'demo' || (CONFIG.BACKEND === 'sheet' && !CONFIG.API_URL);
@@ -887,12 +893,12 @@ async function apiOnce(action, payload) {
    一個人在一團只有一筆訂單文件，大家各寫各的，不會互相蓋掉；截止時間由 Firestore 規則把關 */
 const Fire = (() => {
   const V = '11.0.2', BASE = 'https://www.gstatic.com/firebasejs/' + V + '/';
-  let db = null, fs = null, ready = null;
+  let db = null, fs = null, ready = null, fbApp = null;
   const raw = { shops: null, meta: null, groups: null, orders: null };
   const init = () => ready || (ready = (async () => {
     const [appMod, fsMod] = await Promise.all([import(BASE + 'firebase-app.js'), import(BASE + 'firebase-firestore.js')]);
     fs = fsMod;
-    const app = appMod.initializeApp(CONFIG.FIREBASE);
+    const app = fbApp = appMod.initializeApp(CONFIG.FIREBASE);
     // 存在手機的快取：斷網時還能看、寫入會排隊，連上後自動送出
     try { db = fs.initializeFirestore(app, { localCache: fs.persistentLocalCache({ tabManager: fs.persistentMultipleTabManager() }) }); }
     catch (e) { db = fs.getFirestore(app); }
@@ -1013,9 +1019,18 @@ const Fire = (() => {
       return { ok: true };
     },
     async saveMembers(p) { need(p); const list = cleanMembers(p.members); await metaUpdate(m => ({ members: list, options: m.options })); return { ok: true }; },
+    // 訂飯提醒通知：文件 ID 就是這支手機的推播代碼（規則設成不能列出來，只有 Apps Script 讀得到）
+    async pushOn(p) { await fs.setDoc(fs.doc(db, 'push', p.token), { token: p.token, name: String(p.name || '').slice(0, 20), at: now() }); return { ok: true }; },
+    async pushOff(p) { await fs.deleteDoc(fs.doc(db, 'push', p.token)); return { ok: true }; },
   };
   return {
     subscribe,
+    async pushToken(reg) {
+      await init();
+      const m = await import(BASE + 'firebase-messaging.js');
+      if (!(await m.isSupported())) throw new Error('這個瀏覽器不支援通知');
+      return m.getToken(m.getMessaging(fbApp), { vapidKey: CONFIG.VAPID, serviceWorkerRegistration: reg });
+    },
     async call(action, p = {}) {
       if (action === 'bootstrap') return null;            // 資料由即時監聽推送，不用另外抓
       await init(); await loaded;                          // 資料第一次到齊前先等，避免誤判「找不到這一團」
@@ -1267,8 +1282,9 @@ function renderMain() {
   } else main.innerHTML = homeHtml();
 }
 
-/* 訂飯提醒：有便當團的日子，10:00 起首頁置頂提醒負責人打電話訂；10:30 還沒按「已訂」就變紅 */
-const BOOK_FROM = 10 * 60, BOOK_LATE = 10 * 60 + 30, BOOK_UNTIL = 14 * 60;
+/* 訂飯提醒：有便當團的日子，9:30 起首頁置頂提醒負責人打電話訂；10:00 還沒按「已訂」就變紅
+   （9:40、9:50 網頁推播，10:00 LINE 群組 @all 由 Apps Script 的 checkDeadlines 負責） */
+const BOOK_FROM = 9 * 60 + 30, BOOK_LATE = 10 * 60, BOOK_UNTIL = 14 * 60;
 const minsNow = () => { const d = new Date(now()); return d.getHours() * 60 + d.getMinutes(); };
 // 今天截止、有人點的便當團（沒人點就不用打電話）
 const bookGroups = () => S.data.groups.filter(g => g.status !== 'deleted' && sameDay(g.deadline, now()) && shopOf(g).type === '便當' && ordersOf(g.id).some(o => o.lines.length))
@@ -1282,10 +1298,37 @@ function bookHtml() {
     if (g.booked) return `<button class="bookdone" data-act="unbook" data-id="${esc(g.id)}">✔ ${esc(g.shop)} 已訂（${esc(g.booked.by || '有人')} ${fmtTime(g.booked.at)}）</button>`;
     const still = isOpen(g) ? ` · ${fmtTime(g.deadline)} 截止` : '';
     return `<div class="bookbar ${lv === 2 ? 'late' : ''}" role="alert">
-      <span class="bk-t"><b>${lv === 2 ? '⚠️ 10:30 了，便當還沒訂！' : '🍱 便當還沒訂'}</b>
+      <span class="bk-t"><b>${lv === 2 ? '⚠️ 10:00 了，便當還沒訂！' : '🍱 便當還沒訂'}</b>
       <small class="num">${esc(g.shop)} · ${qty} 份${still}${shop.phone ? ' · ' + esc(shop.phone) : ''}</small></span>
       <button class="bk-btn" data-act="book" data-id="${esc(g.id)}">已訂</button></div>`;
   }).join('');
+}
+
+/* 訂飯提醒通知（網頁推播）：iPhone 要「加入主畫面」從主畫面打開才能用；LINE 內建瀏覽器不行 */
+const Push = {
+  ios: /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1),
+  standalone: () => (window.matchMedia && matchMedia('(display-mode: standalone)').matches) || navigator.standalone === true,
+  can: () => FIRE && !!CONFIG.VAPID && 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window,
+  on: () => Push.can() && !!store.get('jt_push', '') && Notification.permission === 'granted',
+  async token() {
+    const reg = await navigator.serviceWorker.register('firebase-messaging-sw.js');
+    await navigator.serviceWorker.ready;
+    return Fire.pushToken(reg);
+  },
+};
+function pushHtml() {
+  if (!FIRE || !CONFIG.VAPID) return '';
+  const row = (t, sub, btn) => `<div class="pushrow"><span class="pr-t"><b>${t}</b><small>${sub}</small></span>${btn}</div>`;
+  if (!Push.can()) return Push.ios && !Push.standalone()
+    ? row('🔔 訂飯提醒通知', 'iPhone 要用 Safari 開這個網頁 → 分享 → 加入主畫面，再從主畫面打開才能開通知', '') : '';
+  if (Notification.permission === 'denied') return row('🔕 通知被封鎖了', '到手機的「設定 → 通知」把揪團點餐打開', '');
+  if (Push.on()) return row('🔔 訂飯提醒通知已開啟', '有便當團的日子，9:40、9:50 還沒人按「已訂」就通知這支手機', `<button class="sbtn" data-act="push-off">關閉</button>`);
+  return row('🔔 訂飯提醒通知', '負責訂便當的人開：9:40、9:50 還沒人按「已訂」就通知你', `<button class="sbtn" data-act="push-on">開啟</button>`);
+}
+// 打開時順手更新推播代碼（代碼偶爾會換）
+async function pushRefresh() {
+  if (!Push.on()) return;
+  try { const t = await Push.token(); if (t) { await api('pushOn', { token: t, name: S.me || '' }); store.set('jt_push', t); } } catch (e) { /* 下次再說 */ }
 }
 
 async function setBooked(gid, on) {
@@ -1312,6 +1355,7 @@ function homeHtml() {
     : `<div class="empty-st"><span class="glyph bento">揪</span><b>現在沒有開團</b><p>開團的人按「開一團」；不知道吃什麼，就交給「隨機」。</p>
       <div style="display:flex;gap:10px;justify-content:center"><button class="btn ghost auto" data-act="admin">${I.lock}開一團</button><button class="btn auto" data-act="rand">${I.dice}隨機開團</button></div></div>`;
   if (past.length) h += `<div class="sect-h"><h2>已截止</h2><span>最近 3 天</span></div><div class="list">${past.map(g => gcard(g, true)).join('')}</div>`;
+  h += pushHtml();
   return h;
 }
 function gcard(g, past) {
@@ -2642,6 +2686,22 @@ const ACT = {
   },
   'open-today': () => { location.hash = 'today'; },
   book: el => setBooked(el.dataset.id, true),
+  'push-on': async () => {
+    // iPhone：要求通知權限一定要在按下去的當下，不能先做別的事
+    let perm = Notification.permission;
+    if (perm !== 'granted') { try { perm = await Notification.requestPermission(); } catch (e) { perm = 'denied'; } }
+    if (perm !== 'granted') { renderMain(); return toast('沒有允許通知，所以開不了'); }
+    toast('設定中…');
+    try {
+      const t = await Push.token(); if (!t) throw new Error('拿不到通知代碼');
+      await api('pushOn', { token: t, name: S.me || '' });
+      store.set('jt_push', t); renderMain(); toast('訂飯提醒通知開好了');
+    } catch (e) { toast('開啟失敗：' + (e.message || '連線失敗')); }
+  },
+  'push-off': async () => {
+    const t = store.get('jt_push', ''); store.set('jt_push', ''); renderMain();
+    try { if (t) await api('pushOff', { token: t }); toast('已關閉訂飯提醒通知'); } catch (e) { toast('已關閉（伺服器那邊等下次再清）'); }
+  },
   unbook: async el => {
     const g = S.data.groups.find(x => x.id === el.dataset.id); if (!g || !g.booked) return;
     if (await confirmSheet('改回還沒訂', `「${g.shop}」會改回「便當還沒訂」，大家的首頁會再出現提醒。`, '改回還沒訂')) setBooked(g.id, false);
@@ -2764,6 +2824,7 @@ window.addEventListener('pagehide', flushAll);
   if (FIRE) Fire.subscribe().catch(e => { if (!S.loaded) { S.loadErr = e; render(); } });
   else refresh();
   setTimeout(() => checkUpdate(true), 1200);
+  setTimeout(pushRefresh, 4000);
 })();
 </script>
 </body>
