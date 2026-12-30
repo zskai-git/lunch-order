@@ -1076,7 +1076,8 @@ function groupOpts(key) {
   return out;
 }
 const hasOwnOpts = name => !!name && S.data.options.some(o => o.type === name);
-const optionsFor = shop => hasOwnOpts(shop.name) ? groupOpts(shop.name) : groupOpts(shop.type);
+// 2026-12-30 起：便當店沒設專屬選項 = 沒有選項（只選品項，要交代的寫備註）；飲料店沒設專屬的才套用飲料共用（甜度、冰塊）
+const optionsFor = shop => hasOwnOpts(shop.name) ? groupOpts(shop.name) : shop.type === '飲料' ? groupOpts('飲料') : [];
 // 統計用：選項照選項組的順序排，單選組沒選的補上預設值（例如沒選麵就是「意麵」）
 // 選項組可以只套用到某些分類（例如「換麵體」只給鍋燒類）；沒設定 = 全部分類
 const appliesTo = (g, cat) => !g.cats || !g.cats.length || g.cats.includes(cat);
@@ -2203,7 +2204,7 @@ function shopEditHtml() {
   return `<div class="panel">
     <label class="lbl" style="margin-top:0" for="ed-name">店名</label><input class="field" id="ed-name" data-f="name" maxlength="30" value="${esc(s.name)}" placeholder="例如：巷口自助餐">
     <label class="lbl">類型</label><div class="chips">${['便當', '飲料'].map(t => `<button class="chip ${s.type === t ? 'on' : ''}" data-act="ed-type" data-v="${t}">${t}</button>`).join('')}</div>
-    <div class="hint">${hasOwnOpts(E.orig) ? '這家店使用自己的專屬選項' : `點餐時使用「${s.type}」共用選項（${esc(groupOpts(s.type).map(g => g.name).join('、') || '目前是空的')}）`}，可以到「選項」修改。</div>
+    <div class="hint">${hasOwnOpts(E.orig) ? '這家店使用自己的專屬選項，可以到「選項」修改。' : drink ? `點餐時使用飲料共用選項（${esc(groupOpts('飲料').map(g => g.name).join('、') || '目前是空的')}），可以到「選項」修改。` : '這家店沒有選項，點餐只選品項和數量；需要的話到「選項」幫它建立專屬選項。'}</div>
     <label class="lbl" for="ed-phone">電話</label><input class="field" id="ed-phone" data-f="phone" type="tel" maxlength="30" value="${esc(s.phone)}" placeholder="選填">
     <label class="lbl" for="ed-note">備註</label><input class="field" id="ed-note" data-f="note" maxlength="60" value="${esc(s.note)}" placeholder="選填，例如：滿 10 杯外送">
     <label class="lbl">公休日</label><div class="chips sm">${WEEK_ORDER.map(d => `<button class="chip ${s.closed.includes(d) ? 'on' : ''}" data-act="ed-closed" data-v="${d}">週${WEEK[d]}</button>`).join('')}</div>
@@ -2323,8 +2324,11 @@ function loadOpt(type) {
 function aOptionsHtml() {
   if (!S.opt) loadOpt('飲料');
   const O = S.opt, shop = O.shared ? null : S.data.shops.find(s => s.name === O.type);
-  const keys = [['飲料', '飲料共用'], ['便當', '便當共用']].concat(S.data.shops.map(s => [s.name, s.name]));
+  const keys = [['飲料', '飲料共用']].concat(S.data.shops.map(s => [s.name, s.name]));
   let h = `<div class="chips" style="margin-top:14px">${keys.map(([k, l]) => `<button class="chip ${O.type === k ? 'on' : ''}" data-act="opt-type" data-v="${esc(k)}">${esc(l)}${hasOwnOpts(k) && k !== '飲料' && k !== '便當' ? ' <small>專屬</small>' : ''}</button>`).join('')}</div>`;
+  if (!O.own && shop && shop.type !== '飲料') return h + `<div class="panel"><b>「${esc(O.type)}」目前沒有選項</b>
+    <div class="hint">點餐時只選品項和數量，要交代的寫備註。需要辣度、麵體、加點這類選項的話，可以幫它建一套。</div>
+    <button class="btn" style="width:100%;margin-top:14px" data-act="opt-own">建立專屬選項</button></div>`;
   if (!O.own) return h + `<div class="panel"><b>「${esc(O.type)}」目前使用「${esc(shop ? shop.type : '')}共用」選項</b>
     <div class="hint">${esc(groupOpts(shop ? shop.type : '').map(g => g.name + '：' + g.items.map(i => i.label).join('、')).join('　') || '共用選項是空的')}</div>
     <div class="hint">這家店的甜度、冰塊或加料跟別家不一樣的話，可以幫它建一套專屬選項，不會影響其他店。</div>
@@ -2343,7 +2347,7 @@ function aOptionsHtml() {
     <button class="addrow" data-act="oi-add" data-gi="${gi}">${I.plusSm}新增選項</button>
   </div>`).join('')}
   <button class="btn ghost" style="width:100%;margin-top:12px" data-act="og-add">${I.plusSm}新增選項組</button>
-  ${O.shared ? '' : `<button class="btn ghost danger" style="width:100%;margin-top:28px" data-act="opt-revert">刪除專屬選項，改回用共用的</button>`}`;
+  ${O.shared ? '' : `<button class="btn ghost danger" style="width:100%;margin-top:28px" data-act="opt-revert">${shop && shop.type === '飲料' ? '刪除專屬選項，改回用共用的' : '刪除專屬選項（改成沒有選項）'}</button>`}`;
 }
 async function saveOptions() {
   const O = S.opt, labels = new Set(), names = new Set();
@@ -2513,14 +2517,17 @@ const ADMIN_ACT = {
   },
   'opt-own': () => {
     const shop = S.data.shops.find(s => s.name === S.opt.type); if (!shop) return;
-    S.opt.groups = cloneGroups(groupOpts(shop.type)); S.opt.own = true; S.opt.dirty = true;
-    renderMain(); renderBar(); toast('已複製共用選項，改好後按儲存');
+    const drink = shop.type === '飲料';
+    S.opt.groups = drink ? cloneGroups(groupOpts('飲料')) : [{ name: '', multi: false, required: false, cats: [], items: [{ label: '', add: '', def: false }] }];
+    S.opt.own = true; S.opt.dirty = true;
+    renderMain(); renderBar(); toast(drink ? '已複製共用選項，改好後按儲存' : '填好選項組後按儲存');
   },
   'opt-revert': async () => {
     const key = S.opt.type;
-    if (!(await confirmSheet('改回共用選項', '「' + key + '」的專屬選項會刪除，之後點餐改用共用的那一套。', '改回共用', true))) return;
+    const drink = (S.data.shops.find(x => x.name === key) || {}).type === '飲料';
+    if (!(await confirmSheet(drink ? '改回共用選項' : '刪除專屬選項', '「' + key + '」的專屬選項會刪除，之後點餐' + (drink ? '改用飲料共用的那一套。' : '就沒有選項了。'), drink ? '改回共用' : '刪除', true))) return;
     const done = busy('處理中…');
-    try { await api('saveOptions', { pin: PIN, type: key, groups: [] }); await refresh(); done(); toast('已改回共用選項'); loadOpt(key); renderMain(); renderBar(); }
+    try { await api('saveOptions', { pin: PIN, type: key, groups: [] }); await refresh(); done(); toast(drink ? '已改回共用選項' : '已刪除專屬選項'); loadOpt(key); renderMain(); renderBar(); }
     catch (err) { done(); toast(err.message || '沒有成功，再試一次'); }
   },
   'og-up': el => edChange(() => swap(S.opt.groups, +el.dataset.gi, +el.dataset.gi - 1)),

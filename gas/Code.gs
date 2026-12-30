@@ -329,7 +329,8 @@ function normOpts_(d, shopName, opts, cat) {
   opts = opts || [];
   const shop = d.shops.filter(s => s.name === shopName)[0] || { type: '便當' };
   const own = d.options.some(o => o.type === shopName);
-  const rows = d.options.filter(o => o.type === (own ? shopName : shop.type)), groups = [];
+  const key = own ? shopName : shop.type === '飲料' ? '飲料' : '';      // 便當店沒專屬選項 = 沒有選項
+  const rows = key ? d.options.filter(o => o.type === key) : [], groups = [];
   rows.forEach(o => {
     let g = groups.filter(x => x.name === o.group)[0];
     if (!g) { g = { name: o.group, multi: !!o.multi, labels: [], def: '', cats: o.cats || [] }; groups.push(g); }
